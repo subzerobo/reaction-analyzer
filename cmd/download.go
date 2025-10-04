@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -26,24 +27,38 @@ type Reaction struct {
 }
 
 var (
-	startURL string
-	outFile  string
-	sleepDur time.Duration
+	startURL      string
+	sleepDur      time.Duration
+	workdir       string
+	existingPath  string
+	stopWhenKnown bool
+	maxPages      int
 )
 
-func init() {
-	downloadCmd.Flags().StringVar(&startURL, "start", "https://www.internetconsultatie.nl/naturalisatietermijn/reacties", "start URL for reactions list")
-	downloadCmd.Flags().StringVar(&outFile, "out", "reactions.json", "output JSON path")
-	downloadCmd.Flags().DurationVar(&sleepDur, "sleep", 500*time.Millisecond, "polite delay between pages")
-	rootCmd.AddCommand(downloadCmd)
-}
+func CreateDownloadCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "download",
+		Short: "Download reactions (incremental) and save to JSON",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			outFile := filepath.Join(workdir, "reactions.json")
+			if err := os.MkdirAll(workdir, 0o755); err != nil {
+				return err
+			}
+			return runDownloadIncremental(startURL, existingPath, outFile, sleepDur, stopWhenKnown, maxPages)
+		},
+	}
 
-var downloadCmd = &cobra.Command{
-	Use:   "download",
-	Short: "Download all reactions and save to JSON",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		return runDownload(startURL, outFile, sleepDur)
-	},
+	cmd.Flags().StringVar(&startURL, "start",
+		"https://www.internetconsultatie.nl/naturalisatietermijn/reacties",
+		"start URL for reactions list")
+
+	cmd.Flags().DurationVar(&sleepDur, "sleep", 200*time.Millisecond, "polite delay between pages")
+	cmd.Flags().StringVar(&workdir, "workdir", "data/releases/local", "directory to write outputs")
+	cmd.Flags().StringVar(&existingPath, "existing", "data/current/reactions.json", "path to current (already downloaded) reactions.json")
+	cmd.Flags().BoolVar(&stopWhenKnown, "stop-when-known", true, "stop paging when a page adds no new items")
+	cmd.Flags().IntVar(&maxPages, "max-pages", 0, "optional hard limit on number of list pages to crawl (0 = no limit)")
+
+	return cmd
 }
 
 func fetchDocument(client *http.Client, pageURL string) (*goquery.Document, error) {
@@ -72,7 +87,7 @@ func resolveURL(base, href string) string {
 	return baseu.ResolveReference(u).String()
 }
 
-func parseListPage(client *http.Client, pageURL string) (reactions []Reaction, nextPageURL string, err error) {
+func parseListPage(client *http.Client, pageURL string) (items []Reaction, nextPageURL string, err error) {
 	doc, err := fetchDocument(client, pageURL)
 	if err != nil {
 		return nil, "", err
@@ -98,7 +113,7 @@ func parseListPage(client *http.Client, pageURL string) (reactions []Reaction, n
 			}
 		}
 
-		reactions = append(reactions, Reaction{
+		items = append(items, Reaction{
 			Title:  title,
 			Author: title,
 			Place:  place,
@@ -107,6 +122,7 @@ func parseListPage(client *http.Client, pageURL string) (reactions []Reaction, n
 		})
 	})
 
+	// Find "next" page by locating the entry after the active page in the pagination list.
 	nextPageURL = ""
 	doc.Find("div.pagination__index ul").EachWithBreak(func(_ int, ul *goquery.Selection) bool {
 		foundActive := false
@@ -128,7 +144,7 @@ func parseListPage(client *http.Client, pageURL string) (reactions []Reaction, n
 		return false
 	})
 
-	return reactions, nextPageURL, nil
+	return items, nextPageURL, nil
 }
 
 func fetchFullText(client *http.Client, reactionURL string) (string, error) {
@@ -165,49 +181,152 @@ func fetchFullText(client *http.Client, reactionURL string) (string, error) {
 	return strings.TrimSpace(strings.Join(out, "\n\n")), nil
 }
 
-func runDownload(startURL, outPath string, sleep time.Duration) error {
-	client := &http.Client{Timeout: 25 * time.Second}
-	all := make([]Reaction, 0)
-	next := startURL
-	page := 1
+func loadExisting(path string) ([]Reaction, map[string]Reaction, map[string]struct{}) {
+	var existing []Reaction
+	known := make(map[string]struct{})
+	byURL := make(map[string]Reaction)
 
+	b, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("info: no existing dataset at %s (fresh run): %v", path, err)
+		return nil, byURL, known
+	}
+	if err := json.Unmarshal(b, &existing); err != nil {
+		log.Printf("warning: failed to parse existing dataset %s: %v", path, err)
+		return nil, byURL, known
+	}
+	for _, r := range existing {
+		if r.URL == "" {
+			continue
+		}
+		known[r.URL] = struct{}{}
+		byURL[r.URL] = r
+	}
+	log.Printf("Loaded %d existing reactions from %s", len(existing), path)
+	return existing, byURL, known
+}
+
+// dedupAndMergePrependNew merges by URL (preferring freshly scraped records),
+// then returns a slice where NEW items come first (in discovery order),
+// followed by the existing items in their original order (skipping ones already added).
+func dedupAndMergePrependNew(existingList []Reaction, existingByURL map[string]Reaction, newly []Reaction) []Reaction {
+	// Apply "fresh beats old" for any overlaps.
+	for _, r := range newly {
+		if r.URL == "" {
+			continue
+		}
+		existingByURL[r.URL] = r
+	}
+
+	// Build a set for quick lookup of new URLs.
+	newSet := make(map[string]struct{}, len(newly))
+	for _, r := range newly {
+		if r.URL != "" {
+			newSet[r.URL] = struct{}{}
+		}
+	}
+
+	out := make([]Reaction, 0, len(existingByURL))
+
+	// 1) Prepend newly discovered, in the order we found them this run.
+	for _, r := range newly {
+		if r.URL == "" {
+			continue
+		}
+		// Use the merged version from existingByURL (so fields from fresh scrape are kept).
+		out = append(out, existingByURL[r.URL])
+	}
+
+	// 2) Append prior items in their original order, skipping anything already added.
+	for _, r := range existingList {
+		if r.URL == "" {
+			continue
+		}
+		if _, isNew := newSet[r.URL]; isNew {
+			continue
+		}
+		// Use the possibly-updated record stored in existingByURL (keeps any fresh fields).
+		out = append(out, existingByURL[r.URL])
+	}
+
+	return out
+}
+
+func runDownloadIncremental(listStart, existingJSON, outJSON string, sleep time.Duration, stopWhenKnown bool, maxPages int) error {
+	client := &http.Client{Timeout: 25 * time.Second}
+
+	existingList, existingByURL, known := loadExisting(existingJSON)
+	newOnThisRun := make([]Reaction, 0, 64)
+
+	next := listStart
+	page := 1
 	for next != "" {
-		log.Printf("Fetching page %d: %s", page, next)
-		reactions, nextPage, err := parseListPage(client, next)
+		if maxPages > 0 && page > maxPages {
+			log.Printf("Reached max pages limit (%d)", maxPages)
+			break
+		}
+		log.Printf("Fetching list page %d: %s", page, next)
+
+		items, nextPage, err := parseListPage(client, next)
 		if err != nil {
 			return fmt.Errorf("parse page %d: %w", page, err)
 		}
-		for i := range reactions {
-			if reactions[i].URL != "" {
-				txt, err := fetchFullText(client, reactions[i].URL)
-				if err != nil {
-					log.Printf("warning: full text %s: %v", reactions[i].URL, err)
-				} else {
-					reactions[i].FullText = txt
-				}
+
+		addedThisPage := 0
+		for i := range items {
+			u := strings.TrimSpace(items[i].URL)
+			if u == "" {
+				continue
+			}
+			if _, ok := known[u]; ok {
+				// already have it → keep existing record; no fetch
+				continue
+			}
+			// new item → fetch full text
+			txt, err := fetchFullText(client, u)
+			if err != nil {
+				log.Printf("warning: full text %s: %v", u, err)
+				// still keep the shell record without full_text so we don't miss the URL
+			}
+			items[i].FullText = txt
+			newOnThisRun = append(newOnThisRun, items[i])
+			known[u] = struct{}{}
+			addedThisPage++
+			if sleep > 0 {
+				time.Sleep(sleep)
 			}
 		}
-		all = append(all, reactions...)
+
+		log.Printf("Page %d: %d new / %d total listed", page, addedThisPage, len(items))
+		if stopWhenKnown && addedThisPage == 0 {
+			log.Printf("No new items on page %d; stopping (stop-when-known=true).", page)
+			break
+		}
+
 		if nextPage == "" || nextPage == next {
 			break
 		}
 		next = nextPage
 		page++
-		if sleep > 0 {
-			time.Sleep(sleep)
-		}
 	}
 
-	f, err := os.Create(outPath)
+	// IMPORTANT: New items go to the TOP.
+	merged := dedupAndMergePrependNew(existingList, existingByURL, newOnThisRun)
+
+	if err := os.MkdirAll(filepath.Dir(outJSON), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(outJSON)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(all); err != nil {
+	if err := enc.Encode(merged); err != nil {
 		return err
 	}
-	log.Printf("Saved %d reactions to %s", len(all), outPath)
+	log.Printf("Saved merged dataset with %d reactions to %s (new this run: %d). New items are at the TOP.",
+		len(merged), outJSON, len(newOnThisRun))
 	return nil
 }

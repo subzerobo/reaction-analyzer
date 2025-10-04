@@ -1,0 +1,2 @@
+# minute hour day month weekday  command
+50 13 * * * /bin/sh -lc "/app/bin/run-pipeline.sh" >> /var/log/cron.log 2>&1

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,24 +17,26 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// Flags
 var (
-	inFile    string
 	modelName string
 	chunkSize int
+	aworkdir  string // NEW
 )
 
 func init() {
-	analyzeCmd.Flags().StringVar(&inFile, "file", "reactions.json", "path to reactions.json")
 	analyzeCmd.Flags().StringVar(&modelName, "model", "gpt-4o-mini", "OpenAI model name")
 	analyzeCmd.Flags().IntVar(&chunkSize, "chunk", 30, "reactions per request")
+	analyzeCmd.Flags().StringVar(&aworkdir, "workdir", "data/releases/local", "directory to read/write analysis files")
 	rootCmd.AddCommand(analyzeCmd)
 }
 
 var analyzeCmd = &cobra.Command{
 	Use:   "analyze",
-	Short: "Analyze reactions.json with OpenAI and aggregate results",
+	Short: "Analyze reactions.json with OpenAI and aggregate results (combined & raw)",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runAnalyze(inFile, modelName, chunkSize)
+		inFile := filepath.Join(aworkdir, "reactions.json")
+		return runAnalyze(inFile, modelName, chunkSize, aworkdir)
 	},
 }
 
@@ -46,14 +49,20 @@ func readJSON(path string, v any) error {
 }
 
 func writeJSON(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0644)
+	return os.WriteFile(path, b, 0o644)
 }
 
 func writeCategoryCSV(path string, cats map[string]Category) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	type kv struct {
 		tag string
 		cnt int
@@ -84,6 +93,9 @@ func writeCategoryCSV(path string, cats map[string]Category) error {
 }
 
 func writeSentimentCSV(path string, s Sentiment) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	f, err := os.Create(path)
 	if err != nil {
 		return err
@@ -151,7 +163,81 @@ func uniqAppend(dst []string, items ...string) []string {
 	return dst
 }
 
-func analyzeChunk(ctx context.Context, cli *openai.Client, model string, reactions []Reaction) (ChunkResult, error) {
+func analyzeChunkWithKnownTags(ctx context.Context, cli *openai.Client, model string, reactions []Reaction, knownTags []string) (ChunkResult, error) {
+	type mini struct {
+		URL      string `json:"url,omitempty"`
+		FullText string `json:"full_text"`
+	}
+	mins := make([]mini, 0, len(reactions))
+	for _, r := range reactions {
+		mins = append(mins, mini{URL: r.URL, FullText: r.FullText})
+	}
+	inputJSON, _ := json.Marshal(mins)
+
+	known := ""
+	if len(knownTags) > 0 {
+		known = "\n\nKnown category tags from previous batches (prefer these exact names):\n- " +
+			strings.Join(knownTags, "\n- ")
+	}
+
+	sys := `You are an analyst reviewing public comments on a Dutch law proposal to extend the naturalisation term to 10 years.
+
+Return JSON ONLY that matches this schema (no extra text):
+
+{
+  "categories": [
+    { "tag": "snake_case_short_label", "description": "1–2 sentences", "count": 0, "examples": ["excerpt1", "excerpt2"] }
+  ],
+  "sentiment": { "favor": 0, "oppose": 0, "mixed": 0, "neutral": 0 },
+  "reasons": { "support": ["..."], "oppose": ["..."] },
+  "suggestions": ["..."]
+}
+
+- Merge semantically similar categories before outputting JSON.
+- Ensure favor+oppose+mixed+neutral == number_of_comments_in_this_batch.`
+
+	user := fmt.Sprintf(`Here is the JSON array of comments (url, full_text):
+%s
+number_of_comments_in_this_batch: %d%s
+
+Produce the CONSOLIDATED JSON object as specified above. Do not include any prose outside JSON.`,
+		string(inputJSON), len(mins), known)
+
+	req := openai.ChatCompletionRequest{
+		Model:       model,
+		Temperature: 0.2,
+		Messages: []openai.ChatCompletionMessage{
+			{Role: openai.ChatMessageRoleSystem, Content: sys},
+			{Role: openai.ChatMessageRoleUser, Content: user},
+		},
+		ResponseFormat: &openai.ChatCompletionResponseFormat{
+			Type: openai.ChatCompletionResponseFormatTypeJSONObject,
+		},
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := cli.CreateChatCompletion(ctx, req)
+		if err == nil {
+			var out ChunkResult
+			raw := strings.TrimSpace(resp.Choices[0].Message.Content)
+			if err := json.Unmarshal([]byte(raw), &out); err != nil {
+				raw = strings.TrimPrefix(raw, "```json")
+				raw = strings.TrimPrefix(raw, "```")
+				raw = strings.TrimSuffix(raw, "```")
+				if err2 := json.Unmarshal([]byte(strings.TrimSpace(raw)), &out); err2 != nil {
+					return ChunkResult{}, fmt.Errorf("json parse failed: %v\npayload: %s", err2, raw)
+				}
+			}
+			return out, nil
+		}
+		lastErr = err
+		time.Sleep(time.Duration(1+attempt) * time.Second)
+	}
+	return ChunkResult{}, lastErr
+}
+
+func analyzeChunkRaw(ctx context.Context, cli *openai.Client, model string, reactions []Reaction) (ChunkResult, error) {
 	type mini struct {
 		URL      string `json:"url,omitempty"`
 		FullText string `json:"full_text"`
@@ -163,27 +249,26 @@ func analyzeChunk(ctx context.Context, cli *openai.Client, model string, reactio
 	inputJSON, _ := json.Marshal(mins)
 
 	sys := `You are an analyst reviewing public comments on a Dutch law proposal to extend the naturalisation term to 10 years.
-Return JSON ONLY that matches this schema (no extra text):
 
+Return JSON ONLY that matches this schema (no extra text):
 {
   "categories": [
-    { "tag": "snake_case_short_label", "description": "short explanation", "count": 0, "examples": ["short excerpt 1", "short excerpt 2"] }
+    { "tag": "short_snake_case_label", "description": "1–2 sentences", "count": 0, "examples": ["excerpt1", "excerpt2"] }
   ],
   "sentiment": { "favor": 0, "oppose": 0, "mixed": 0, "neutral": 0 },
   "reasons": { "support": ["..."], "oppose": ["..."] },
   "suggestions": ["..."]
 }
 
-Guidelines:
-- Identify distinct categories of ideas/arguments/concerns; use consistent snake_case tags.
-- Count how many DISTINCT comments raise each category (not mentions).
-- Sentiment = how many comments are favor/oppose/mixed/neutral overall.
-- Include 1–3 short evidence excerpts per major category (trimmed).`
+- DO NOT MERGE similar tags in this raw pass.
+- Assign every comment to exactly one sentiment bucket.`
 
 	user := fmt.Sprintf(`Here is the JSON array of comments (url, full_text):
 %s
+number_of_comments_in_this_batch: %d
 
-Produce the JSON object as specified above. Do not include any prose outside JSON.`, string(inputJSON))
+Produce the JSON object as specified above. Do not include any prose outside JSON.`,
+		string(inputJSON), len(mins))
 
 	req := openai.ChatCompletionRequest{
 		Model:       model,
@@ -260,7 +345,7 @@ func recomputePercentages(s *Sentiment) {
 	}
 }
 
-func runAnalyze(file string, model string, chunkSize int) error {
+func runAnalyze(file string, model string, chunkSize int, outdir string) error {
 	apiKey := os.Getenv("OPENAI_API_KEY")
 	if apiKey == "" {
 		return fmt.Errorf("please set OPENAI_API_KEY")
@@ -277,35 +362,90 @@ func runAnalyze(file string, model string, chunkSize int) error {
 	log.Printf("Loaded %d reactions from %s", len(reactions), file)
 
 	parts := chunk(reactions, chunkSize)
-	agg := Aggregate{
+
+	combinedAgg := Aggregate{
 		Categories:    map[string]Category{},
 		Sentiment:     Sentiment{},
 		Reasons:       Reasons{},
 		Suggestions:   []string{},
 		TotalComments: len(reactions),
 	}
-
 	ctx := context.Background()
+	seen := make([]string, 0, 64)
+
 	for i, p := range parts {
-		log.Printf("Analyzing chunk %d/%d (%d comments)...", i+1, len(parts), len(p))
-		res, err := analyzeChunk(ctx, cli, model, p)
+		log.Printf("[COMBINED] Analyzing chunk %d/%d (%d comments)...", i+1, len(parts), len(p))
+		res, err := analyzeChunkWithKnownTags(ctx, cli, model, p, seen)
 		if err != nil {
-			return fmt.Errorf("chunk %d failed: %w", i+1, err)
+			return fmt.Errorf("combined chunk %d failed: %w", i+1, err)
 		}
-		mergeResults(&agg, res)
+		for _, c := range res.Categories {
+			seen = append(seen, normTag(c.Tag))
+		}
+		mergeResults(&combinedAgg, res)
+	}
+	recomputePercentages(&combinedAgg.Sentiment)
+
+	if err := writeJSON(filepath.Join(outdir, "analysis_combined.json"), combinedAgg); err != nil {
+		return err
+	}
+	if err := writeCategoryCSV(filepath.Join(outdir, "category_counts_combined.csv"), combinedAgg.Categories); err != nil {
+		return err
 	}
 
-	recomputePercentages(&agg.Sentiment)
-	if err := writeJSON("analysis_aggregated.json", agg); err != nil {
+	rawAgg := Aggregate{
+		Categories:    map[string]Category{},
+		Sentiment:     Sentiment{},
+		Reasons:       Reasons{},
+		Suggestions:   []string{},
+		TotalComments: len(reactions),
+	}
+	for i, p := range parts {
+		log.Printf("[RAW] Analyzing chunk %d/%d (%d comments)...", i+1, len(parts), len(p))
+		res, err := analyzeChunkRaw(ctx, cli, model, p)
+		if err != nil {
+			return fmt.Errorf("raw chunk %d failed: %w", i+1, err)
+		}
+		mergeResults(&rawAgg, res)
+	}
+	recomputePercentages(&rawAgg.Sentiment)
+
+	if err := writeJSON(filepath.Join(outdir, "analysis_raw.json"), rawAgg); err != nil {
 		return err
 	}
-	if err := writeCategoryCSV("category_counts.csv", agg.Categories); err != nil {
+	if err := writeCategoryCSV(filepath.Join(outdir, "category_counts_raw.csv"), rawAgg.Categories); err != nil {
 		return err
 	}
-	if err := writeSentimentCSV("sentiment_counts.csv", agg.Sentiment); err != nil {
+	if err := writeSentimentCSV(filepath.Join(outdir, "sentiment_counts.csv"), combinedAgg.Sentiment); err != nil {
 		return err
 	}
 
-	log.Printf("Done.\n- analysis_aggregated.json\n- category_counts.csv\n- sentiment_counts.csv")
+	type dualOut struct {
+		Categories         map[string]Category `json:"categories"`          // RAW
+		CombinedCategories map[string]Category `json:"combined_categories"` // COMBINED
+		Sentiment          Sentiment           `json:"sentiment"`
+		Reasons            Reasons             `json:"reasons"`
+		Suggestions        []string            `json:"suggestions"`
+		TotalComments      int                 `json:"total_comments"`
+	}
+	dual := dualOut{
+		Categories:         rawAgg.Categories,
+		CombinedCategories: combinedAgg.Categories,
+		Sentiment:          combinedAgg.Sentiment,
+		Reasons:            combinedAgg.Reasons,
+		Suggestions:        combinedAgg.Suggestions,
+		TotalComments:      len(reactions),
+	}
+	if err := writeJSON(filepath.Join(outdir, "analysis_dual.json"), dual); err != nil {
+		return err
+	}
+
+	log.Printf("Done.\n- %s\n- %s\n- %s\n- %s\n- %s\n- %s",
+		filepath.Join(outdir, "analysis_combined.json"),
+		filepath.Join(outdir, "analysis_raw.json"),
+		filepath.Join(outdir, "analysis_dual.json"),
+		filepath.Join(outdir, "category_counts_combined.csv"),
+		filepath.Join(outdir, "category_counts_raw.csv"),
+		filepath.Join(outdir, "sentiment_counts.csv"))
 	return nil
 }
